@@ -1,0 +1,15 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: rythm-lab-db
+    environment:
+      POSTGRES_USER: rythm
+      POSTGRES_PASSWORD: rythm_dev_password
+      POSTGRES_DB: rythm_lab
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+volumes:
+  postgres_data:

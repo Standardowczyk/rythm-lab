@@ -1,15 +1,21 @@
-use axum::{Json, Router, routing::get};
+use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use serde::Serialize;
+use sqlx::{FromRow, PgPool, postgres::PgPoolOptions};
+use std::env;
 
-// `#[derive(Serialize)]` generates code at compile time that converts
-// this Rust struct into a JSON object when returned from an endpoint.
-#[derive(Serialize)]
+// `FromRow` allows `sqlx` to map columns from a PostgreSQL row directly
+// into fields of this Rust struct by matching their names.
+#[derive(Serialize, FromRow)]
 struct Part {
-    id: u32,
+    id: i32,
+    sku: String,
     name: String,
     category: String,
-    price_pln: f64,
-    stock: u32,
+    specs: String,
+    // Always store money as integer minor units (grosze/cents) to avoid float rounding bugs.
+    price_grosze: i64,
+    stock_available: i32,
+    stock_reserved: i32,
 }
 
 #[derive(Serialize)]
@@ -18,9 +24,6 @@ struct HealthResponse {
     service: &'static str,
 }
 
-// Handler for `GET /` and `GET /health`.
-// Returning `Json<T>` tells Axum to set the `Content-Type: application/json`
-// HTTP header automatically and serialize the struct into the response body.
 async fn health_check() -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
@@ -28,65 +31,62 @@ async fn health_check() -> Json<HealthResponse> {
     })
 }
 
-// Handler for `GET /api/parts`.
-// Currently returns hardcoded sample items; will be replaced by PostgreSQL queries.
-async fn list_parts() -> Json<Vec<Part>> {
-    let sample_parts = vec![
-        Part {
-            id: 1,
-            name: "Sanwa OBSA-60UK Square Button".to_string(),
-            category: "buttons".to_string(),
-            price_pln: 65.00,
-            stock: 14,
-        },
-        Part {
-            id: 2,
-            name: "Omron D2MV-01-1C3 Microswitch (50g)".to_string(),
-            category: "switches".to_string(),
-            price_pln: 14.50,
-            stock: 48,
-        },
-        Part {
-            id: 3,
-            name: "RP2040 Rhythm Controller PCB".to_string(),
-            category: "electronics".to_string(),
-            price_pln: 120.00,
-            stock: 5,
-        },
-    ];
+// `State(pool): State<PgPool>` extracts the shared database connection pool
+// attached to the `Router` in `main()`.
+// Returning `Result<OkType, ErrType>` lets Axum automatically send `200 OK` with JSON
+// on success, or `500 Internal Server Error` if the database query fails.
+async fn list_parts(State(pool): State<PgPool>) -> Result<Json<Vec<Part>>, StatusCode> {
+    let parts = sqlx::query_as::<_, Part>(
+        "SELECT id, sku, name, category, specs, price_grosze, stock_available, stock_reserved
+         FROM parts
+         ORDER BY id ASC",
+    )
+    .fetch_all(&pool)
+    .await
+    .map_err(|err| {
+        eprintln!("Database error while fetching parts: {err}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
 
-    Json(sample_parts)
+    Ok(Json(parts))
 }
 
-// Standard `fn main()` in Rust cannot be `async`.
-// `#[tokio::main]` wraps our main function in Tokio's asynchronous runtime,
-// allowing the server to handle many concurrent network requests efficiently.
 #[tokio::main]
 async fn main() {
-    // 1. `app` (Router): The application's routing table / traffic dispatcher.
-    // It maps incoming HTTP paths + methods (e.g., GET /api/parts) to specific Rust functions.
-    // If a client requests a path not registered here, `Router` automatically responds with 404.
+    // Load variables from `.env` file into the process environment.
+    dotenvy::dotenv().ok();
+
+    let database_url = env::var("DATABASE_URL")
+        .expect("DATABASE_URL must be set in .env or environment variables");
+
+    // Create a connection pool (`PgPool`). Opening a new TCP/TLS connection to Postgres
+    // for every HTTP request is slow; a pool keeps up to 5 connections open and reuses them.
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&database_url)
+        .await
+        .expect("Failed to connect to PostgreSQL");
+
+    // Automatically run any pending SQL files from `./migrations` at startup.
+    sqlx::migrate!("./migrations")
+        .run(&pool)
+        .await
+        .expect("Failed to run database migrations");
+
+    // `.with_state(pool)` makes the connection pool available to all route handlers.
+    // `PgPool` uses an `Arc` internally, so cloning it per request is cheap (pointer copy).
     let app = Router::new()
         .route("/", get(health_check))
         .route("/health", get(health_check))
-        .route("/api/parts", get(list_parts));
+        .route("/api/parts", get(list_parts))
+        .with_state(pool);
 
-    // 2. `listener` (TcpListener): Low-level network socket bound to the OS.
-    // `0.0.0.0:3000` means "listen on port 3000 across all network interfaces"
-    // (accessible via localhost, 127.0.0.1, or local LAN IP).
-    // `.await` pauses execution until the OS confirms the port is reserved for us.
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000")
         .await
         .expect("Failed to bind to port 3000");
 
     println!("Server rythm-lab running on http://localhost:3000");
 
-    // 3. `axum::serve`: The bridge connecting the raw network socket (`listener`)
-    // with our HTTP routing logic (`app`). It runs an infinite loop that:
-    //   a) Accepts incoming TCP connections from `listener`
-    //   b) Parses raw bytes into HTTP requests
-    //   c) Passes each request to `app` to find and run the matching handler
-    //   d) Sends the serialized HTTP response back to the client
     axum::serve(listener, app)
         .await
         .expect("Server encountered a fatal error");
