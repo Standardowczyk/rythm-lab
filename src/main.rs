@@ -1,5 +1,6 @@
 mod error;
 mod inventory;
+mod payments;
 
 use axum::{
     Json, Router,
@@ -74,6 +75,8 @@ async fn main() {
         .route("/health", get(health_check))
         .route("/api/parts", get(list_parts))
         .route("/api/reservations", post(inventory::reserve_part))
+        .route("/api/payments/checkout", post(payments::checkout))
+        .route("/api/orders", get(payments::list_orders))
         .with_state(pool);
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000")

@@ -19,6 +19,9 @@ pub enum AppError {
 
     #[error("Database error")]
     Database(#[from] sqlx::Error),
+
+    #[error("Conflict: {0}")]
+    Conflict(String),
 }
 
 #[derive(Serialize)]
@@ -36,6 +39,7 @@ impl IntoResponse for AppError {
                 eprintln!("Internal database error: {err}");
                 StatusCode::INTERNAL_SERVER_ERROR // 500
             }
+            AppError::Conflict(_) => StatusCode::CONFLICT, // 409
         };
 
         let body = Json(ErrorBody {
